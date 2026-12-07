@@ -1,0 +1,177 @@
+name: Cloud PC (noVNC)
+
+# Temporary Windows cloud PC: TightVNC + noVNC (browser) + cloudflared tunnel.
+# Triggered by pushing this file (or manually via workflow_dispatch).
+# The VNC password is generated randomly on the runner, NEVER printed in
+# plaintext: it is only emitted RSA-encrypted (public key below) and written
+# RSA-encrypted to connection.enc in this repo. Only the holder of the
+# matching private key can read it.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  cloud-pc:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up desktop access
+        shell: pwsh
+        env:
+          RSA_PUBKEY: |
+            -----BEGIN PUBLIC KEY-----
+            MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0/MEVpdgVJ/MgLZNMD8N
+            Os1aND66UvkzPyeSojeGPYm90Vf0J7RBGfNnWgXahswq49epXsb5XY4Y5wj259+i
+            2LZNmb5cDXCMZCEaIMZA7aU7UCfYUsBfhg3AA0708kOFBOrf8+aqS1bY40am8C/9
+            f/SwRIF6Vj7uX2BfXQxXGPjK1TsIP9gmYp9RH0yKtKp9SMu2PJqdsjp/VQB3Nqxe
+            RU8SxaBwtq2GJcWiy0Dje9IQD6BE/ddXZENzsUODNmFl1Oyd5h2LzATN6611VJzJ
+            hwCEOIM8VxVuin7OOXD8iDh7c7WTXv0NBGNQPR3l2omK/KF0SHyYC3DQrvqp55sW
+            DQIDAQAB
+            -----END PUBLIC KEY-----
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # ---------- 1. Random 8-char VNC password ----------
+          $chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789'
+          $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+          $rb = New-Object byte[] 8
+          $rng.GetBytes($rb)
+          $vncPass = -join ($rb | ForEach-Object { $chars[$_ % $chars.Length] })
+          Write-Output "::add-mask::$vncPass"
+          $rsa = [System.Security.Cryptography.RSA]::Create()
+          $rsa.ImportFromPem($env:RSA_PUBKEY)
+          $encPassB64 = [Convert]::ToBase64String($rsa.Encrypt(
+            [System.Text.Encoding]::UTF8.GetBytes($vncPass),
+            [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256))
+          Write-Output "ENCRYPTED_VNC_PASSWORD=$encPassB64"
+
+          # ---------- 2. Install TightVNC ----------
+          choco install tightvnc -y --no-progress
+          $tvnDir = 'C:\Program Files\TightVNC'
+          $tvnExe = Join-Path $tvnDir 'tvnserver.exe'
+          if (-not (Test-Path $tvnExe)) { throw 'tvnserver.exe not found after choco install' }
+
+          # ---------- 3. DES-obfuscate password for TightVNC registry (fixed VNC key) ----------
+          $pwBytes = New-Object byte[] 8
+          $ascii = [System.Text.Encoding]::ASCII.GetBytes($vncPass)
+          [Array]::Copy($ascii, $pwBytes, [Math]::Min(8, $ascii.Length))
+          [IO.File]::WriteAllBytes("$env:TEMP\vnc_pw.bin", $pwBytes)
+          $encDes = $null
+          try {
+            $des = [System.Security.Cryptography.DES]::Create()
+            $des.Mode = [System.Security.Cryptography.CipherMode]::ECB
+            $des.Padding = [System.Security.Cryptography.PaddingMode]::None
+            $des.Key = [byte[]](0xE8, 0x4A, 0xD6, 0x60, 0xC4, 0x72, 0x1A, 0xE0)
+            $encDes = $des.CreateEncryptor().TransformFinalBlock($pwBytes, 0, 8)
+          } catch {
+            Write-Output '.NET DES failed, falling back to openssl with legacy provider'
+            $openssl = 'C:\Program Files\Git\usr\bin\openssl.exe'
+            & $openssl enc -des-ecb -provider legacy -provider default -K e84ad660c4721ae0 -nopad -nosalt -in "$env:TEMP\vnc_pw.bin" -out "$env:TEMP\vnc_pw.enc"
+            if ($LASTEXITCODE -ne 0) { throw 'openssl DES failed too' }
+            $encDes = [IO.File]::ReadAllBytes("$env:TEMP\vnc_pw.enc")
+          }
+          Remove-Item "$env:TEMP\vnc_pw.bin" -Force -ErrorAction SilentlyContinue
+          Remove-Item "$env:TEMP\vnc_pw.enc" -Force -ErrorAction SilentlyContinue
+          if ($encDes.Length -ne 8) { throw 'VNC password blob is not 8 bytes' }
+
+          foreach ($base in @('HKLM:\SOFTWARE\TightVNC\Server', 'HKLM:\SOFTWARE\WOW6432Node\TightVNC\Server')) {
+            if (-not (Test-Path $base)) { New-Item -Path $base -Force | Out-Null }
+            New-ItemProperty -Path $base -Name 'Password' -PropertyType Binary -Value $encDes -Force | Out-Null
+            New-ItemProperty -Path $base -Name 'UseVncAuthentication' -PropertyType DWord -Value 1 -Force | Out-Null
+            New-ItemProperty -Path $base -Name 'UseControlAuthentication' -PropertyType DWord -Value 0 -Force | Out-Null
+            New-ItemProperty -Path $base -Name 'RfbPort' -PropertyType DWord -Value 5900 -Force | Out-Null
+            New-ItemProperty -Path $base -Name 'AcceptHttpConnections' -PropertyType DWord -Value 0 -Force | Out-Null
+            New-ItemProperty -Path $base -Name 'LoopbackOnly' -PropertyType DWord -Value 0 -Force | Out-Null
+          }
+
+          # ---------- 4. Start TightVNC service ----------
+          $svc = Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue
+          if ($null -eq $svc) {
+            & $tvnExe -install
+            Start-Sleep 3
+          }
+          Restart-Service -Name 'tvnserver' -Force -ErrorAction SilentlyContinue
+          Start-Sleep 5
+          $listening = Get-NetTCPConnection -LocalPort 5900 -State Listen -ErrorAction SilentlyContinue
+          if (-not $listening) { throw 'TightVNC is not listening on 5900' }
+          Write-Output 'VNC_OK=5900 listening'
+
+          # ---------- 5. noVNC + websockify on :6080 ----------
+          Invoke-WebRequest -Uri 'https://codeload.github.com/novnc/noVNC/zip/refs/heads/master' -OutFile "$env:TEMP\novnc.zip"
+          Expand-Archive -Path "$env:TEMP\novnc.zip" -DestinationPath 'C:\' -Force
+          python -m pip install --quiet --disable-pip-version-check websockify
+          Start-Process -FilePath 'python' -ArgumentList '-m', 'websockify', '--web', 'C:\noVNC-master', '6080', 'localhost:5900' -RedirectStandardOutput 'C:\websockify.out.log' -RedirectStandardError 'C:\websockify.err.log' -WindowStyle Hidden
+          Start-Sleep 8
+          $page = Invoke-WebRequest -Uri 'http://localhost:6080/vnc.html' -UseBasicParsing -ErrorAction Stop
+          if ($page.StatusCode -ne 200) { throw "noVNC page returned $($page.StatusCode)" }
+          Write-Output 'NOVNC_LOCAL_OK=200'
+
+          # ---------- 6. cloudflared quick tunnel (via Chocolatey) ----------
+          choco install cloudflared -y --no-progress
+          Start-Process -FilePath 'C:\ProgramData\chocolatey\bin\cloudflared.exe' -ArgumentList 'tunnel', '--url', 'http://localhost:6080' -RedirectStandardOutput 'C:\cf.out.log' -RedirectStandardError 'C:\cf.err.log' -WindowStyle Hidden
+          $novncUrl = $null
+          for ($i = 0; $i -lt 24; $i++) {
+            Start-Sleep 5
+            $text = ''
+            if (Test-Path 'C:\cf.out.log') { $text += Get-Content 'C:\cf.out.log' -Raw -ErrorAction SilentlyContinue }
+            if (Test-Path 'C:\cf.err.log') { $text += Get-Content 'C:\cf.err.log' -Raw -ErrorAction SilentlyContinue }
+            $m = [regex]::Match($text, 'https://[a-z0-9\-]+\.trycloudflare\.com')
+            if ($m.Success) { $novncUrl = $m.Value; break }
+          }
+          if (-not $novncUrl) { throw 'cloudflared tunnel URL not found in logs' }
+          Write-Output "NOVNC_URL=$novncUrl"
+
+          # ---------- 7. Roblox Studio (best effort, non-fatal) ----------
+          $studioInstalled = $false
+          try {
+            $installer = "$env:TEMP\RobloxStudioLauncherBeta.exe"
+            Invoke-WebRequest -Uri 'https://setup.rbxcdn.com/RobloxStudioLauncherBeta.exe' -OutFile $installer
+            $proc = Start-Process -FilePath $installer -PassThru
+            $deadline = (Get-Date).AddSeconds(240)
+            while ((Get-Date) -lt $deadline) {
+              $exe = Get-ChildItem "$env:LOCALAPPDATA\Roblox\Versions\*\RobloxStudioBeta.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($exe) { $studioInstalled = $true; break }
+              Start-Sleep 5
+            }
+            Get-Process -Name 'RobloxStudioBeta' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Get-Process -Name 'RobloxStudioLauncherBeta' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          } catch {
+            Write-Output "Studio install failed (non-fatal): $($_.Exception.Message)"
+          }
+          Write-Output "STUDIO_INSTALLED=$studioInstalled"
+
+          # ---------- 8. Publish encrypted connection info to the repo ----------
+          $info = @{
+            novnc_url = $novncUrl
+            vnc_password = $vncPass
+            studio_installed = $studioInstalled
+            started_utc = (Get-Date).ToUniversalTime().ToString('o')
+            timeout_minutes = 360
+          } | ConvertTo-Json -Compress
+          $encInfo = [Convert]::ToBase64String($rsa.Encrypt(
+            [System.Text.Encoding]::UTF8.GetBytes($info),
+            [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256))
+          Set-Content -Path 'connection.enc' -Value $encInfo -NoNewline
+          git config user.email 'cloud-pc@local'
+          git config user.name 'cloud-pc'
+          git add connection.enc
+          git commit -m 'Add connection info [skip ci]'
+          git push origin main
+          Write-Output 'CONNECTION_FILE_PUSHED=connection.enc'
+
+          # ---------- 9. Keep alive until near the 6h limit ----------
+          $end = (Get-Date).AddMinutes(330)
+          while ((Get-Date) -lt $end) {
+            $left = [math]::Max(0, [math]::Round(($end - (Get-Date)).TotalMinutes))
+            Write-Output "HEARTBEAT: ~$left min left. NOVNC_URL=$novncUrl"
+            Start-Sleep -Seconds 300
+          }
+          Write-Output 'Keep-alive finished, job ending.'
