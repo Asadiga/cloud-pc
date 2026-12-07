@@ -13,6 +13,14 @@ name: Cloud PC (noVNC)
 # (Root cause of the 2026-12-07 failure: the old 2048-bit key with OAEP-SHA256
 # allows at most 190 bytes of plaintext, but the old connection-info JSON was
 # ~200 bytes, so [RSA]::Encrypt threw at line 121.)
+# (Root cause of the 2026-12-07 22:xx failure: the noVNC page loaded but
+# Connect was rejected with "Sorry, loopback connections are not enabled".
+# websockify connects to the VNC server via 127.0.0.1, and TightVNC refuses
+# loopback connections unless AllowLoopback=1 is set in the Server registry
+# key (default 0). Fixed below: AllowLoopback=1 is written with the other
+# registry values, the service is restarted so it takes effect, and
+# websockify additionally targets the runner's non-loopback LAN IP when one
+# is found, so the connection never arrives from 127.0.0.1 at all.)
 
 on:
   push:
@@ -133,6 +141,11 @@ jobs:
             New-ItemProperty -Path $base -Name 'RfbPort' -PropertyType DWord -Value 5900 -Force | Out-Null
             New-ItemProperty -Path $base -Name 'AcceptHttpConnections' -PropertyType DWord -Value 0 -Force | Out-Null
             New-ItemProperty -Path $base -Name 'LoopbackOnly' -PropertyType DWord -Value 0 -Force | Out-Null
+            # Allow loopback connections: websockify connects to the VNC server
+            # from the same machine (127.0.0.1); TightVNC rejects loopback
+            # connections by default ("Sorry, loopback connections are not
+            # enabled"). Must be set BEFORE the service (re)starts in step 4.
+            New-ItemProperty -Path $base -Name 'AllowLoopback' -PropertyType DWord -Value 1 -Force | Out-Null
           }
 
           # ---------- 4. Start TightVNC service ----------
@@ -146,12 +159,47 @@ jobs:
           $listening = Get-NetTCPConnection -LocalPort 5900 -State Listen -ErrorAction SilentlyContinue
           if (-not $listening) { throw 'TightVNC is not listening on 5900' }
           Write-Output 'VNC_OK=5900 listening'
+          # Prove the loopback fix took effect: read back AllowLoopback from
+          # the registry after the restart (fail loudly if it is not 1, so a
+          # bad run dies here instead of at first browser Connect).
+          $allowLoopback = $null
+          foreach ($base in @('HKLM:\SOFTWARE\TightVNC\Server', 'HKLM:\SOFTWARE\WOW6432Node\TightVNC\Server')) {
+            $v = (Get-ItemProperty -Path $base -Name 'AllowLoopback' -ErrorAction SilentlyContinue).AllowLoopback
+            if ($null -ne $v) { $allowLoopback = $v; break }
+          }
+          Write-Output "ALLOWLOOPBACK=$allowLoopback"
+          if ($allowLoopback -ne 1) { throw 'AllowLoopback is not 1 after service restart' }
 
           # ---------- 5. noVNC + websockify on :6080 ----------
           Invoke-WebRequest -Uri 'https://codeload.github.com/novnc/noVNC/zip/refs/heads/master' -OutFile "$env:TEMP\novnc.zip"
           Expand-Archive -Path "$env:TEMP\novnc.zip" -DestinationPath 'C:\' -Force
           python -m pip install --quiet --disable-pip-version-check websockify
-          Start-Process -FilePath 'python' -ArgumentList '-m', 'websockify', '--web', 'C:\noVNC-master', '6080', 'localhost:5900' -RedirectStandardOutput 'C:\websockify.out.log' -RedirectStandardError 'C:\websockify.err.log' -WindowStyle Hidden
+          # Belt-and-braces for the loopback rejection: prefer the runner's
+          # non-loopback LAN IPv4 address as the websockify VNC target, so the
+          # connection never arrives from 127.0.0.1 at all. Verify the LAN
+          # address actually serves an RFB banner first; fall back to
+          # localhost (which works now that AllowLoopback=1) if it does not.
+          $vncHost = 'localhost'
+          $lanIp = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+            Select-Object -First 1 -ExpandProperty IPAddress
+          if ($lanIp) {
+            try {
+              $tcp = New-Object System.Net.Sockets.TcpClient
+              $tcp.Connect($lanIp, 5900)
+              $tcp.ReceiveTimeout = 5000
+              $stream = $tcp.GetStream()
+              $buf = New-Object byte[] 12
+              $read = $stream.Read($buf, 0, 12)
+              $banner = [System.Text.Encoding]::ASCII.GetString($buf, 0, $read)
+              $tcp.Close()
+              if ($banner -like 'RFB*') { $vncHost = $lanIp }
+            } catch {
+              Write-Output "LAN IP RFB check failed ($lanIp): $($_.Exception.Message); using localhost"
+            }
+          }
+          Write-Output "VNC_TARGET=${vncHost}:5900"
+          Start-Process -FilePath 'python' -ArgumentList '-m', 'websockify', '--web', 'C:\noVNC-master', '6080', "${vncHost}:5900" -RedirectStandardOutput 'C:\websockify.out.log' -RedirectStandardError 'C:\websockify.err.log' -WindowStyle Hidden
           Start-Sleep 8
           $page = Invoke-WebRequest -Uri 'http://localhost:6080/vnc.html' -UseBasicParsing -ErrorAction Stop
           if ($page.StatusCode -ne 200) { throw "noVNC page returned $($page.StatusCode)" }
