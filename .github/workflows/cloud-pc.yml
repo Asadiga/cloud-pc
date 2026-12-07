@@ -3,9 +3,16 @@ name: Cloud PC (noVNC)
 # Temporary Windows cloud PC: TightVNC + noVNC (browser) + cloudflared tunnel.
 # Triggered by pushing this file (or manually via workflow_dispatch).
 # The VNC password is generated randomly on the runner, NEVER printed in
-# plaintext: it is only emitted RSA-encrypted (public key below) and written
-# RSA-encrypted to connection.enc in this repo. Only the holder of the
-# matching private key can read it.
+# plaintext: it is only emitted RSA-encrypted (4096-bit public key below) and
+# written RSA-encrypted to connection.enc in this repo. Only the holder of the
+# matching private key can read it. If RSA encryption fails on the runner, the
+# VNC password falls back to the embedded FALLBACK_VNC_PASS (known to the
+# operator) and the log prints only RSA_FALLBACK_USED, never the password.
+# The encrypted payload is kept tiny (vnc_password + studio_installed only);
+# the noVNC URL is printed in plaintext in the log, so it is NOT included.
+# (Root cause of the 2026-12-07 failure: the old 2048-bit key with OAEP-SHA256
+# allows at most 190 bytes of plaintext, but the old connection-info JSON was
+# ~200 bytes, so [RSA]::Encrypt threw at line 121.)
 
 on:
   push:
@@ -28,14 +35,22 @@ jobs:
         env:
           RSA_PUBKEY: |
             -----BEGIN PUBLIC KEY-----
-            MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0/MEVpdgVJ/MgLZNMD8N
-            Os1aND66UvkzPyeSojeGPYm90Vf0J7RBGfNnWgXahswq49epXsb5XY4Y5wj259+i
-            2LZNmb5cDXCMZCEaIMZA7aU7UCfYUsBfhg3AA0708kOFBOrf8+aqS1bY40am8C/9
-            f/SwRIF6Vj7uX2BfXQxXGPjK1TsIP9gmYp9RH0yKtKp9SMu2PJqdsjp/VQB3Nqxe
-            RU8SxaBwtq2GJcWiy0Dje9IQD6BE/ddXZENzsUODNmFl1Oyd5h2LzATN6611VJzJ
-            hwCEOIM8VxVuin7OOXD8iDh7c7WTXv0NBGNQPR3l2omK/KF0SHyYC3DQrvqp55sW
-            DQIDAQAB
+            MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAmZwzWEo/go2m6YOjHrSk
+            nJfk42WQghLUbqbKlXd00OW/4UNDoPaSnzu1CFtc+EzjwoDsPhWiFc9pTKPZ+Uh8
+            R0Gv3rHzKqdwWBQUkkf5DSdoo9BrQ5ZsMwePlw2ag9KGUU0+vqGwDgNi1rRuu8OS
+            XP4sNlSagHkNkfVQB3SEUeKTaSsG+M00O0TASMzQA1f4v3sGYGc8t66ZqoNot7GN
+            1shLzkF5GGsKcp32W+orSKax59q2waToe4ok2iyptwhxzML0GYki4PuGaMB2iXn+
+            5KJBiinJ3xWHUFejXsX+qTPSRzfKB6CMwvLEGdV9ZYoTFdHiA4P2/DM1DflQTfpY
+            XKmDFiwtvYP5Spm+s+y7QqJKJwfcwwjXWiS5PSq916JR94DtSZ0W4juyxcvQt3o5
+            fqBzRBt1A/8Guyxjv7J6YgblxW52mgKWS1/f30eClv9y8HrMQ+Kcw3rt6nh612M8
+            bVglF5uOa2s7psLFGCQVNKGxwA3iyJ1HhUrCy0sSGfptt0Rtnht10pWGspLy0b/b
+            DVw5afwyeOQT0SoV8Nh8ITxzJB4WE8NGgEcij2/WGrlVWVjiE9+XBm9anX9Vx3Ao
+            vO7DxiMK3lviHRmQ8lTlGXvhWcSn7BI4UD8vr/CtwJKTdouDjO2Dsl+GW3vy8de6
+            YZ6HrQn1YzUaULPFKn+mM4ECAwEAAQ==
             -----END PUBLIC KEY-----
+          # Fallback VNC password, used ONLY if RSA encryption fails on the
+          # runner (log prints RSA_FALLBACK_USED, never this value).
+          FALLBACK_VNC_PASS: 'Cby22ERV'
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -46,12 +61,40 @@ jobs:
           $rng.GetBytes($rb)
           $vncPass = -join ($rb | ForEach-Object { $chars[$_ % $chars.Length] })
           Write-Output "::add-mask::$vncPass"
-          $rsa = [System.Security.Cryptography.RSA]::Create()
-          $rsa.ImportFromPem($env:RSA_PUBKEY)
-          $encPassB64 = [Convert]::ToBase64String($rsa.Encrypt(
-            [System.Text.Encoding]::UTF8.GetBytes($vncPass),
-            [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256))
-          Write-Output "ENCRYPTED_VNC_PASSWORD=$encPassB64"
+          Write-Output "::add-mask::$env:FALLBACK_VNC_PASS"
+          # RSA helper: tries OaepSHA256, then OaepSHA1; returns base64 or $null.
+          function Protect-WithRSA {
+            param([string]$PlainText)
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($PlainText)
+            foreach ($pad in @(
+              [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256,
+              [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA1)) {
+              try {
+                return [Convert]::ToBase64String($rsa.Encrypt($bytes, $pad))
+              } catch { }
+            }
+            return $null
+          }
+          $rsa = $null
+          $rsaFailed = $false
+          try {
+            $rsa = [System.Security.Cryptography.RSA]::Create()
+            $rsa.ImportFromPem($env:RSA_PUBKEY)
+          } catch {
+            $rsaFailed = $true
+          }
+          $encPassB64 = $null
+          if (-not $rsaFailed) { $encPassB64 = Protect-WithRSA $vncPass }
+          if ($encPassB64) {
+            Write-Output "ENCRYPTED_VNC_PASSWORD=$encPassB64"
+          } else {
+            # RSA unusable on this runner: switch VNC to the embedded fallback
+            # password (known to the operator) BEFORE it is written to the
+            # TightVNC registry below, and keep going.
+            $rsaFailed = $true
+            $vncPass = $env:FALLBACK_VNC_PASS
+            Write-Output 'RSA_FALLBACK_USED'
+          }
 
           # ---------- 2. Install TightVNC ----------
           choco install tightvnc -y --no-progress
@@ -131,16 +174,21 @@ jobs:
 
           # ---------- 7. Roblox Studio (best effort, non-fatal) ----------
           $studioInstalled = $false
+          $studioInstallerExit = 'n/a'
           try {
             $installer = "$env:TEMP\RobloxStudioLauncherBeta.exe"
             Invoke-WebRequest -Uri 'https://setup.rbxcdn.com/RobloxStudioLauncherBeta.exe' -OutFile $installer
             $proc = Start-Process -FilePath $installer -PassThru
             $deadline = (Get-Date).AddSeconds(240)
             while ((Get-Date) -lt $deadline) {
-              $exe = Get-ChildItem "$env:LOCALAPPDATA\Roblox\Versions\*\RobloxStudioBeta.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($proc.HasExited) { $studioInstallerExit = $proc.ExitCode }
+              $exe = Get-ChildItem "$env:LOCALAPPDATA\Roblox\Versions" -Recurse -Filter 'RobloxStudioBeta.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
               if ($exe) { $studioInstalled = $true; break }
               Start-Sleep 5
             }
+            if ($proc.HasExited) { $studioInstallerExit = $proc.ExitCode }
+            Write-Output "STUDIO_INSTALLER_EXIT=$studioInstallerExit"
+            if ($studioInstalled) { Write-Output "STUDIO_EXE=$($exe.FullName)" }
             Get-Process -Name 'RobloxStudioBeta' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             Get-Process -Name 'RobloxStudioLauncherBeta' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           } catch {
@@ -149,16 +197,19 @@ jobs:
           Write-Output "STUDIO_INSTALLED=$studioInstalled"
 
           # ---------- 8. Publish encrypted connection info to the repo ----------
+          # Small payload only (vnc_password + studio_installed): the noVNC URL
+          # is already printed in plaintext in the log, so it is NOT included.
           $info = @{
-            novnc_url = $novncUrl
             vnc_password = $vncPass
             studio_installed = $studioInstalled
-            started_utc = (Get-Date).ToUniversalTime().ToString('o')
-            timeout_minutes = 360
           } | ConvertTo-Json -Compress
-          $encInfo = [Convert]::ToBase64String($rsa.Encrypt(
-            [System.Text.Encoding]::UTF8.GetBytes($info),
-            [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256))
+          $encInfo = $null
+          if (-not $rsaFailed) { $encInfo = Protect-WithRSA $info }
+          if (-not $encInfo) {
+            # RSA unavailable: signal the operator to use the fallback password.
+            Write-Output 'RSA_FALLBACK_USED'
+            $encInfo = 'RSA_FALLBACK_USED'
+          }
           Set-Content -Path 'connection.enc' -Value $encInfo -NoNewline
           git config user.email 'cloud-pc@local'
           git config user.name 'cloud-pc'
