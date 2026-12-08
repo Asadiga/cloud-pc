@@ -1,0 +1,3 @@
+Grand Military Academy v2 build
+Triggered 2026-12-08 ~08:51 CAT
+Goal: replace Part buildings with vetted real Toolbox models in the published place (Universe 10782200866).
